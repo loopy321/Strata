@@ -451,11 +451,13 @@ would be; only one holds the GPU at a time:
 | `auto_swap` | `false` (default): a request for a model that is not loaded gets **409** `model_not_loaded`. `true`: the request switches to its model first. |
 | `swap_wait_s` | How long a switch waits for the running requests of the loaded model (default 120). It never cuts an answer; after that it answers **409** `model_busy` and nothing changes. |
 
-A request goes to the model its `"model"` names (the model's name or an alias, any case). Any other name goes to the
-loaded model, which answers as it does on its own server. `POST /v1/load {"model": "NAME"}` switches: it waits for the
-running requests, unloads the loaded model and loads the other one; requests for the old model get **503**
-`model_switching` with `Retry-After` meanwhile. If the new model cannot load, the old one is loaded again and the answer
-is **503** `model_load_failed` with the reason. `POST /v1/unload {"model": "NAME"}` unloads one. `GET /v1/models` lists
+A request goes to the model its `"model"` names (the model's name or an alias, any case). A text request with an unknown
+model gets **404** `model_not_found` with `--strict-model`; otherwise it goes to the loaded model, which answers as on
+its own server. `POST /v1/load {"model": "NAME"}` switches: it waits for running and queued requests, unloads the loaded
+model and loads the other one. Requests for the old model get **503** `model_switching` with `Retry-After` meanwhile.
+If the new model cannot load, the server returns **503** `model_load_failed`. It loads the previous model again only
+after the failed engine has stopped. If an engine cannot be unloaded, it retains ownership and later switches retry its
+teardown before starting another engine. `POST /v1/unload {"model": "NAME"}` unloads one. `GET /v1/models` lists
 every model as `loaded` or `unloaded`; the other GET routes (`/health`, `/props`, `/metrics`, ...) answer for the loaded
 model, or for the one named by `?model=NAME`. Every model must use the same API key: give it to the server, not in one
 model's config. Each model's own settings (its reasoning-effort words, `env_to_user`, `engine_ready_s`) are in force while

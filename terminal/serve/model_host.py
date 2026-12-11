@@ -24,11 +24,14 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
+
+from serve.server_parts.base import V1_V1_ALIASES
 
 FILE_KEYS = {"models", "default", "auto_swap", "swap_wait_s", "settle_s"}
 MEMBER_KEYS = {"config", "args"}
@@ -36,6 +39,7 @@ MEMBER_KEYS = {"config", "args"}
 PROCESS_ONLY = {"--models": 1, "--default-model": 1, "--owner-fd": 1, "--ready-file": 1, "--config": 1, "--open": 0,
                 "--lazy": 0}
 SWITCH_RETRY_S = 5
+TEXT_ROUTES = {"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"}
 
 
 class ModelsFileError(ValueError):
@@ -179,8 +183,14 @@ class ModelHost:
         name = self.switching or self.active or self.default
         return self.member(name) if name else self.members[0]
 
-    def route(self, asked) -> Member:
-        return self.find(asked) or self.current()
+    def route(self, asked, *, strict: bool = False) -> Member:
+        member = self.find(asked)
+        if member is not None:
+            return member
+        current = self.current()
+        if strict and asked is not None and current.svc.strict_model:
+            raise SwitchError(404, "model_not_found", f"model {asked!r} is not one of this server's models")
+        return current
 
     # ------------------------------------------------------------------ admission
     def admit(self, m: Member, deadline_s: float | None = None) -> None:
@@ -217,6 +227,28 @@ class ModelHost:
             self.cond.notify_all()
 
     # ------------------------------------------------------------------ switching
+    def _drain(self, member: Member, deadline: float) -> None:
+        with self.cond:
+            while member.inflight:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise SwitchError(409, "model_busy", f"{member.name} still has {member.inflight} request(s) "
+                                      "running or queued; try again after they finish")
+                self.cond.wait(min(0.25, left))
+
+    def _release(self, member: Member, wait_s: float = 0.0) -> str:
+        try:
+            result = member.svc.unload_waiting(wait_s) if wait_s else member.svc.unload()
+        except (OSError, RuntimeError) as exc:
+            raise SwitchError(503, "model_unload_failed", f"{member.name} could not unload: {exc}",
+                              retry_after=SWITCH_RETRY_S) from exc
+        if result == "busy":
+            raise SwitchError(409, "model_busy", f"{member.name} is busy; try again when it has finished")
+        if result not in ("unloaded", "not loaded", "asleep"):
+            raise SwitchError(503, "model_unload_failed", f"{member.name} did not unload ({result})",
+                              retry_after=SWITCH_RETRY_S)
+        return result
+
     def switch(self, name: str, wait_s: float | None = None) -> dict:
         """Make member `name` the one that holds the GPU and load it.  -> {"status": "loaded", "model", "from",
         "seconds"}; SwitchError when it cannot (busy, another switch, a load that failed: the previous member is
@@ -236,22 +268,11 @@ class ModelHost:
             self.switching = target.name
             self.cond.notify_all()
             deadline = time.monotonic() + wait_s
-            while old is not None and old.inflight > 0:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    self.switching = None
-                    self.cond.notify_all()
-                    raise SwitchError(409, "model_busy", f"{old.name} still has {old.inflight} request(s) running "
-                                      f"after {wait_s:g} s; try again when they have finished")
-                self.cond.wait(min(0.25, left))
         ok = False
         try:
             if old is not None:
-                r = old.svc.unload_waiting(max(0.0, deadline - time.monotonic()))
-                if r == "busy":
-                    raise SwitchError(409, "model_busy", f"{old.name} is busy; try again when it has finished")
-                if r == "unsupported":
-                    raise SwitchError(409, "model_busy", f"{old.name} cannot be unloaded by this server")
+                self._drain(old, deadline)
+                r = self._release(old, max(0.0, deadline - time.monotonic()))
                 print(f"[strata] models: {old.name} {r} ({time.monotonic() - t0:.1f} s)", flush=True)
                 if self.settle_s:
                     time.sleep(self.settle_s)
@@ -275,27 +296,35 @@ class ModelHost:
         return out
 
     def _rollback(self, target: Member, old: Member | None, e: Exception):
-        print(f"[strata] models: {target.name} could not be loaded ({e})"
-              + (f"; loading {old.name} again" if old else ""), flush=True)
-        try:
-            target.svc.unload()
-        except Exception:                               # noqa: BLE001 - the engine may be gone already
-            pass
+        print(f"[strata] models: {target.name} could not be loaded ({e})", flush=True)
         back = None
-        if old is not None:
+        pending = None
+        try:
+            self._release(target)
+        except SwitchError as cleanup:
+            # Keep ownership even if the child is unusable; a later switch must retry its teardown.
+            pending = target.name
+            print(f"[strata] models: {cleanup}", flush=True)
+        if pending is None and old is not None:
             try:
                 old.activate()
                 old.svc.load()
                 back = old.name
             except Exception as e2:                     # noqa: BLE001
-                print(f"[strata] models: {old.name} could not be loaded again either ({e2}); no model is loaded",
-                      flush=True)
+                print(f"[strata] models: {old.name} could not be loaded again either ({e2})", flush=True)
+                try:
+                    self._release(old)
+                except SwitchError as cleanup:
+                    pending = old.name
+                    print(f"[strata] models: {cleanup}", flush=True)
         with self.cond:
-            self.active = back
+            self.active = pending or back
         self.last_switch = {"status": "failed", "model": target.name, "error": str(e), "back": back,
                             "at": time.time()}
+        detail = (f"; {pending} still needs to finish unloading" if pending else
+                  f"; {back} is loaded again" if back else "; no model is loaded")
         raise SwitchError(503, "model_load_failed", f"{target.name} could not be loaded: {e}"
-                          + (f"; {back} is loaded again" if back else "; no model is loaded")) from e
+                          + detail, retry_after=SWITCH_RETRY_S if pending else None) from e
 
     def unload(self, name: str, wait_s: float = 0.0) -> str:
         """POST /v1/unload {"model": name}: the member's own unload; it keeps the GPU's ownership only while loaded."""
@@ -306,12 +335,20 @@ class ModelHost:
             if self.switching is not None:
                 raise SwitchError(409, "model_switching", f"the server is switching to {self.switching}",
                                   retry_after=SWITCH_RETRY_S)
-        r = m.svc.unload_waiting(wait_s) if wait_s else m.svc.unload()
-        if r in ("unloaded", "not loaded", "asleep"):
+            if self.active != m.name:
+                return "not loaded"
+            self.switching = m.name
+        deadline = time.monotonic() + wait_s
+        try:
+            self._drain(m, deadline)
+            result = self._release(m, max(0.0, deadline - time.monotonic()))
             with self.cond:
-                if self.active == m.name and m.inflight == 0:
-                    self.active = None
-        return r
+                self.active = None
+            return result
+        finally:
+            with self.cond:
+                self.switching = None
+                self.cond.notify_all()
 
     # ------------------------------------------------------------------ status
     def model_list(self) -> list[dict]:
@@ -407,6 +444,7 @@ def make_router_handler(host: ModelHost, bad_body=Exception):
 
         def _route(self, p):
             path = p.path.split("?")[0].rstrip("/")
+            path = V1_V1_ALIASES.get(path, path)
             query = parse_qs(urlsplit(p.path).query)
             if p.command == "POST":
                 if not p._authorized():
@@ -421,11 +459,11 @@ def make_router_handler(host: ModelHost, bad_body=Exception):
                 except ValueError:
                     req = None
                 asked = req.get("model") if isinstance(req, dict) else None
-                if path in ("/v1/load", "/v1/unload") and isinstance(asked, str) and asked.strip():
-                    self._load_unload(p, path, req)
+                if path in ("/load", "/unload", "/v1/load", "/v1/unload"):
+                    self._load_unload(p, path, req, asked)
                     return
-                m = host.route(asked)
                 try:
+                    m = host.route(asked, strict=path in TEXT_ROUTES)
                     host.admit(m)
                 except SwitchError as e:
                     self._refuse(p, path, e)
@@ -465,23 +503,27 @@ def make_router_handler(host: ModelHost, bad_body=Exception):
                 body = {"error": error}
             p._json(e.status, body, retry_after=e.retry_after)
 
-        def _load_unload(self, p, path, req):
+        def _load_unload(self, p, path, req, asked):
             if p._foreign_page():
                 return
             if not p._own_page("the model can be loaded or unloaded"):
                 return
+            if not isinstance(req, dict):
+                p._json(400, {"error": {"message": "send a JSON object"}})
+                return
+            name = host.current().name if asked is None else asked
             try:
                 wait = parse_qs(urlsplit(p.path).query).get("wait", [None])[0]
                 wait_s = float(wait) if wait not in (None, "", "0") else 0.0
-                if path == "/v1/load":
-                    out = host.switch(req["model"], wait_s=wait_s or None)
+                if not math.isfinite(wait_s) or not 0 <= wait_s <= 3600:
+                    raise ValueError("invalid wait")
+                if path.endswith("/load"):
+                    out = host.switch(name, wait_s=wait_s or None)
                     m = host.member(out["model"])
                     p._json(200, {**out, **m.svc.v1_status()})
                 else:
-                    r = host.unload(req["model"], wait_s)
-                    if r == "busy":
-                        raise SwitchError(409, "model_busy", "a request is running or queued")
-                    p._json(200, {"status": r, "model": host.find(req["model"]).name})
+                    r = host.unload(name, wait_s)
+                    p._json(200, {"status": r, "model": host.find(name).name})
             except SwitchError as e:
                 self._refuse(p, path, e)
             except ValueError:

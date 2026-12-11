@@ -10,11 +10,13 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from serve import model_host as mh
 from serve.frontend import ChatTemplate
-from serve.server import (BadBody, ByteTokenizer, EngineDied, MockEngine, Server, Service, StrataEngine,
+from serve.server import (BadBody, ByteTokenizer, EngineDied, EngineStuck, MockEngine, Server, Service, StrataEngine,
                           host_names_for, make_handler)
 
 TEMPLATE = Path(__file__).parent / "chat_template.jinja"
@@ -174,6 +176,33 @@ class Switching(Base):
         self.assertEqual((code, body["choices"][0]["message"]["content"]), (200, "Answer from B."))
         self.assertEqual((self.a.svc.engine.running, self.b.svc.engine.running), (False, True))
 
+    def test_concurrent_cold_requests_keep_one_engine_and_correct_identity(self):
+        self.start([self.a, self.b], auto_swap=True)
+        barrier = threading.Barrier(2, timeout=5)
+        a, b = self.a.svc.engine, self.b.svc.engine
+
+        def checked_start(start, other):
+            def restart():
+                self.assertFalse(other.running, "starting an engine on top of its peer")
+                start()
+            return restart
+
+        def ask(model):
+            barrier.wait()
+            status, body, _ = self.chat(model)
+            return status, body.get("model"), body
+
+        with patch.object(a, "restart", checked_start(a.restart, b)), \
+                patch.object(b, "restart", checked_start(b.restart, a)), ThreadPoolExecutor(2) as pool:
+            jobs = {name: pool.submit(ask, name) for name in ("qwen-a", "ink-b")}
+            for model, job in jobs.items():
+                status, returned, body = job.result(timeout=10)
+                if status == 503:
+                    self.assertEqual(body["error"]["code"], "model_switching")
+                else:
+                    self.assertEqual((status, returned), (200, model), body)
+        self.assertEqual(sum(engine.running for engine in (a, b)), 1)
+
     def test_a_failed_load_brings_the_previous_model_back(self):
         self.start([self.a, self.b])
         self.assertEqual(self.chat("qwen-a")[0], 200)
@@ -183,6 +212,52 @@ class Switching(Base):
         self.assertIn("qwen-a is loaded again", body["error"]["message"])
         self.assertEqual((self.host.active, self.a.svc.engine.running, self.a.svc.engine.starts), ("qwen-a", True, 2))
         self.assertEqual(self.chat("qwen-a")[0], 200)
+
+    def test_failed_target_retains_ownership_when_it_cannot_be_reaped(self):
+        self.start([self.a, self.b], auto_swap=True)
+        self.assertEqual(self.chat("qwen-a")[0], 200)
+        failed = self.b.svc.engine
+
+        def fail_after_spawn():
+            failed.running = True
+            raise EngineDied("failed before READY")
+
+        with patch.object(failed, "restart", fail_after_spawn), \
+                patch.object(failed, "unload", side_effect=EngineStuck("child still running")):
+            code, body, _ = self.request("/v1/load", {"model": "ink-b"})
+            self.assertEqual((code, body["error"]["code"]), (503, "model_load_failed"))
+            self.assertEqual(self.host.active, "ink-b")
+            self.assertEqual((self.a.svc.engine.starts, failed.running), (1, True))
+            code, body, headers = self.chat("qwen-a")
+            self.assertEqual((code, body["error"]["code"], headers.get("Retry-After")),
+                             (503, "model_unload_failed", "5"))
+        self.assertEqual(self.chat("qwen-a")[0], 200)
+        self.assertEqual((self.a.svc.engine.starts, failed.running), (2, False))
+
+    def test_strict_lookup_rejects_unknown_id_before_admission(self):
+        self.a.svc.strict_model = self.b.svc.strict_model = True
+        self.start([self.a, self.b], auto_swap=True)
+        code, body, _ = self.chat("gpt-4")
+        self.assertEqual((code, body["error"]["code"]), (404, "model_not_found"))
+        self.assertIsNone(self.host.active)
+        self.assertEqual(self.chat("inkling")[0], 200)
+        self.assertEqual((self.a.svc.engine.starts, self.b.svc.engine.starts), (0, 1))
+
+    def test_every_unload_route_respects_host_reservations(self):
+        self.start([self.a, self.b], auto_swap=True)
+        self.assertEqual(self.chat("qwen-a")[0], 200)
+        # The request has passed the router but is not counted as busy/queued in Service yet.
+        self.host.admit(self.a)
+        try:
+            for path, body in (("/unload", {}), ("/v1/unload", {}), ("/v1/unload", {"model": "qwen-a"})):
+                with self.subTest(path=path, body=body):
+                    code, reply, _ = self.request(path, body)
+                    self.assertEqual((code, reply.get("error", {}).get("code")), (409, "model_busy"))
+                    self.assertTrue(self.a.svc.engine.running)
+        finally:
+            self.host.leave(self.a)
+        self.assertEqual(self.request("/unload", {})[0], 200)
+        self.assertIsNone(self.host.active)
 
     def test_a_switch_waits_for_running_requests_and_refuses_new_ones(self):
         slow = member("qwen-a", "x" * 40, delay_s=0.02)   # ~0.8 s per answer
