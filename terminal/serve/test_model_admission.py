@@ -69,6 +69,8 @@ class Admission(Base):
             with self.subTest(path=path):
                 self.expect_error(self.request(path, {"model": "fast"}, IDLE), 403, "client_policy_denied")
         self.expect_error(self.request("/config", headers=IDLE), 403, "client_policy_denied")
+        self.expect_error(self.request("/v1/chat/completions", {"model": "fast", "strata_mcp": True}, IDLE),
+                          403, "client_policy_denied")
         self.expect_error(self.chat("deep-old", headers={**IDLE, "X-Strata-Allow-Swap": "true"}),
                           403, "client_policy_denied")
         self.expect_error(self.chat(None, headers=IDLE), 400, "model_required")
@@ -77,8 +79,21 @@ class Admission(Base):
                                        {"model": "fast", "allow_swap": True, "switch": "always"},
                                        {**NEVER, "X-Strata-Allow-Swap": "true"}), 409, "model_not_loaded")
         self.assertEqual(self.request("/v1/models")[0], 401)
+        self.assertEqual(self.request("/v1/chat/completions", {"model": "fast", "messages": [
+            {"role": "user", "content": "x" * 256_000},
+        ]})[0], 401)
         self.assertEqual(self.request("/v1/models", headers=IDLE)[0], 200)
         self.assertIsNone(self.host.active)
+
+    def test_registry_without_admission_preserves_catalog_and_load_fields(self):
+        self.start([member("fast", "ok")])
+        code, loaded, _ = self.request("/v1/load", {"model": "fast"})
+        self.assertEqual(code, 200)
+        self.assertNotIn("reason", loaded)
+        code, catalog, _ = self.request("/v1/models")
+        self.assertEqual(code, 200)
+        self.assertEqual(set(catalog), {"object", "data", "active", "switching", "last_switch"})
+        self.assertEqual(set(catalog["last_switch"]), {"status", "model", "from", "seconds", "at"})
 
     def test_header_can_only_reduce_permission_and_auto_swap_is_upper_bound(self):
         self.setup_host(auto_swap=False)

@@ -472,12 +472,13 @@ ready and idle. `when_idle` can reserve a switch after the old member's protecti
 an immediate **409** `model_not_loaded`; a later request can use the warmed model. Neither mode adds a queue. Busy or
 protected residency returns **409** `model_busy`. The host checks these conditions and commits the reservation under
 the same lock as an interactive switch. Active and queued interactive work prevent eviction. Reads of health, metrics,
-and models don't extend protection. A key policy cannot operate the management endpoints. `X-Strata-Allow-Swap: false`
-narrows a request to resident-only; no header grants extra privileges. Keep registries with keys private.
+and models don't extend protection. A policy key cannot operate management endpoints or invoke server-side MCP tools.
+`X-Strata-Allow-Swap: false` narrows a request to resident-only; no header grants extra privileges. Keep registries with
+keys private.
 
-`GET /v1/models` also returns `host` with reservation counts, elapsed idle and remaining protection time, automatic
-return eligibility, refusal counters and the last switch reason. These timers measure the host's inference activity,
-not whether a client application has finished its broader task.
+When registry admission is configured, `GET /v1/models` also returns `host` with reservation counts, elapsed idle and
+remaining protection time, automatic return eligibility, refusal counters and the last switch reason. These timers
+measure the host's inference activity, not whether a client application has finished its broader task.
 
 **Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
 `"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments

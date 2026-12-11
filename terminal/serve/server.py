@@ -8545,7 +8545,10 @@ def make_handler(svc: Service):
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:
-                self._json(409, {"error": {"type": "model_busy", "code": "model_busy", "message": str(e)}})
+                error = {"type": "model_busy", "message": str(e)}
+                if self.no_retry:
+                    error["code"] = "model_busy"
+                self._json(409, {"error": error})
             except QueueWaitExpired as e:
                 error = {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": str(e)}
                 self._note(error=error)

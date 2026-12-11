@@ -191,6 +191,8 @@ class ModelHost:
         self.default = self.find(default).name if default is not None else None
         self.policies = self._key_policies({} if api_key_policies is None else api_key_policies, keys.pop())
         self.local_drain_probe = local_drain_probe
+        self.admission_enabled = bool(self.policies or local_drain_probe or
+                                      any(m.idle_protection_s or m.proactive_return_s is not None for m in members))
         for m in members:
             if m.proactive_return_s is not None and (
                     not self.default or m.proactive_return_s < m.idle_protection_s):
@@ -453,13 +455,16 @@ class ModelHost:
                     self.retry_automatic_at = self.clock() + AUTOMATIC_RETRY_S
                     self.last_switch["reason"] = reason
                 if ok:
-                    self.last_switch = {"status": "loaded", "model": target.name, "from": old.name if old else None,
-                                        "seconds": round(time.monotonic() - t0, 2), "reason": reason, "at": time.time()}
-                    out = dict(self.last_switch)
+                    out = {"status": "loaded", "model": target.name, "from": old.name if old else None,
+                           "seconds": round(time.monotonic() - t0, 2)}
+                    if self.admission_enabled:
+                        out["reason"] = reason
+                    self.last_switch = {**out, "at": time.time()}
                 self.cond.notify_all()
-        print(f"[strata] models: {target.name} loaded{f' (was {old.name})' if old else ''} in {out['seconds']} s ({reason})",
+        suffix = f" ({reason})" if self.admission_enabled else ""
+        print(f"[strata] models: {target.name} loaded{f' (was {old.name})' if old else ''} in {out['seconds']} s{suffix}",
               flush=True)
-        return {k: v for k, v in out.items() if k != "at"}
+        return out
 
     def _rollback(self, target: Member, old: Member | None, e: Exception):
         print(f"[strata] models: {target.name} could not be loaded ({e})", flush=True)
@@ -646,6 +651,7 @@ def make_router_handler(host: ModelHost, bad_body=Exception):
             query = parse_qs(urlsplit(p.path).query)
             if p.command == "POST":
                 if not p._authorized():
+                    p._drain_body()                    # deliver the 401 even when the client is still uploading
                     return
                 policy = host.policies.get(p.key_id)
                 no_swap = any(value.strip().lower() == "false"
@@ -669,6 +675,9 @@ def make_router_handler(host: ModelHost, bad_body=Exception):
                 except ValueError:
                     req = None
                 asked = req.get("model") if isinstance(req, dict) else None
+                if restricted and isinstance(req, dict) and req.get("strata_mcp") is True:
+                    self._policy_denied(p, path, "this client is not allowed to invoke server-side MCP tools")
+                    return
                 if restricted and path == "/completion" and asked is None:
                     asked = (query.get("model") or [None])[0]  # raw /completion has no model field
                 if path in ("/load", "/unload", "/v1/load", "/v1/unload"):
@@ -713,11 +722,12 @@ def make_router_handler(host: ModelHost, bad_body=Exception):
                     return
                 with host.cond:
                     data = host.model_list()
-                    status = host.status()
+                    catalog = {"object": "list", "data": data, "active": host.active, "switching": host.switching,
+                               "last_switch": host.last_switch}
+                    if host.admission_enabled:
+                        catalog["host"] = host.status()
                 if path in ("/v1/models", "/models"):
-                    p._json(200, {"object": "list", "data": data, "active": status["active"],
-                                  "switching": status["switching"], "last_switch": status["last_switch"],
-                                  "host": status})
+                    p._json(200, catalog)
                     return
                 asked = unquote(path[len("/v1/models/" if path.startswith("/v1/") else "/models/"):])
                 item = next((x for x in data if x.get("id") == asked), None)
