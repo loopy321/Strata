@@ -125,6 +125,52 @@ class Lifecycle(unittest.TestCase):
         self.assertIsNone(engine.exit_code())
         engine.close()
 
+    def test_unload_reaps_a_child_that_closed_its_output(self):
+        engine = StrataEngine("missing-executable", ["--max-context", "4096"], lazy=True)
+        proc = mock.Mock(stdin=io.StringIO(), stdout=io.StringIO())
+        proc.poll.return_value = None
+
+        def exit_on_quit(**_):
+            proc.poll.return_value = proc.returncode = 0
+            return 0
+
+        proc.wait.side_effect = exit_on_quit
+        engine.proc, engine.ended = proc, True
+        self.svc.engine = engine
+        self.assertFalse(engine.alive())
+        code, result = self.request("/v1/unload", {})
+        self.assertEqual((code, result["status"]), (200, "unloaded"))
+        proc.wait.assert_called_once()
+        self.assertIsNone(engine.proc)
+
+    def test_unload_refuses_success_if_stopping_the_child_failed(self):
+        engine = StrataEngine("missing-executable", ["--max-context", "4096"], lazy=True)
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.stdin.flush.side_effect = BrokenPipeError()
+        proc.terminate.side_effect = PermissionError()
+        engine.proc, engine.ended = proc, True
+        self.svc.engine = engine
+        self.assertEqual(self.request("/v1/unload", {})[0], 503)
+        self.assertIs(engine.proc, proc)
+
+    def test_restart_does_not_retry_over_a_child_that_failed_to_start(self):
+        engine = StrataEngine("missing-executable", [], lazy=True)
+        engine.RESTART_RETRY_S = 0
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = subprocess.TimeoutExpired("engine", 1)
+
+        def failed_start(instance, *args):
+            instance.proc = proc
+            raise EngineDied("failed before READY")
+
+        with mock.patch.object(StrataEngine, "__init__", autospec=True, side_effect=failed_start) as start:
+            with self.assertRaises(EngineStuck):
+                engine.restart()
+        self.assertEqual(start.call_count, 1)
+        self.assertIs(engine.proc, proc)
+
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = ResidentEngine(tok)

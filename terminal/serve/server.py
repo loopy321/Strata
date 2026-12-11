@@ -1002,14 +1002,11 @@ class StrataEngine:
                     proc.kill()
                 except OSError:
                     pass
-            try:                                        # its pipes and our handle on its log (the log stays)
+            try:                                        # an engine that just closed stdout may still be exiting
                 proc.wait(timeout=5)
-                proc.stdin.close()
-                proc.stdout.close()
-                if log:
-                    self.log.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            self.close()                                # never enter a fallback with the failed child still alive
             if not timed_out and _attempt < START_RETRIES and \
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, proc.returncode):
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
@@ -1400,10 +1397,7 @@ class StrataEngine:
                     self.__init__(*self.spawn)
                     break
                 except RuntimeError:
-                    try:
-                        self.proc.wait(timeout=60)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
+                    self.close()                        # a retry must not overwrite the previous child handle
                     if i == tries - 1:
                         raise
                     print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "
@@ -3289,11 +3283,11 @@ class StrataEngine:
                     self.proc.terminate()
                     self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
             try:
+                self.proc.kill()
                 self.proc.wait(timeout=ENGINE_KILL_WAIT_S)
-            except subprocess.TimeoutExpired:
-                raise EngineStuck("Strata is still releasing GPU/RAM; retry unloading after it exits") from None
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         except OSError:
             pass
         finally:
@@ -3312,6 +3306,8 @@ class StrataEngine:
                 self.ended = True
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
+        if self.proc is not None:
+            raise EngineStuck("Strata is still releasing GPU/RAM; retry unloading after it exits")
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
@@ -5621,7 +5617,9 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            if not self.engine.alive():
+            # An engine whose output closed is unavailable for inference, but can still own the GPU.
+            # If a child handle remains, unload() must close and reap it before reporting success.
+            if not self.engine.alive() and getattr(self.engine, "proc", None) is None:
                 self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
                 self._clear_prompt_caches()
                 return "not loaded"
