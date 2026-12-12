@@ -23,23 +23,30 @@ member).  Process arguments (--host, --port, --api-key, --offline, ...) apply to
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import math
 import threading
 import time
+from collections import Counter
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.server_parts.base import V1_V1_ALIASES
+from serve.server_parts.http_api import matched_key
 
-FILE_KEYS = {"models", "default", "auto_swap", "swap_wait_s", "settle_s"}
-MEMBER_KEYS = {"config", "args"}
+FILE_KEYS = {"models", "default", "auto_swap", "swap_wait_s", "settle_s", "api_key_policies", "local_drain_probe"}
+MEMBER_KEYS = {"config", "args", "idle_protection_s", "proactive_return_s"}
 # server arguments that belong to the process, not to one member
 PROCESS_ONLY = {"--models": 1, "--default-model": 1, "--owner-fd": 1, "--ready-file": 1, "--config": 1, "--open": 0,
                 "--lazy": 0}
 SWITCH_RETRY_S = 5
 TEXT_ROUTES = {"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"}
+INFERENCE_ROUTES = (TEXT_ROUTES - {"/v1/completions"}) | {"/completion"}
+KEY_MONITOR_ROUTES = {"/health", "/api/health", "/v1/status"}
+AUTOMATIC_RETRY_S = 60
 
 
 class ModelsFileError(ValueError):
@@ -84,16 +91,28 @@ def load_models_file(path) -> dict:
             if a.split("=", 1)[0] in PROCESS_ONLY or a in ("--host", "--port", "--api-key"):
                 raise ModelsFileError(f"models entry {i}: {a} belongs to the whole server, not to one model")
         cfg = Path(m["config"])
-        out.append({"config": str(cfg if cfg.is_absolute() else (p.parent / cfg)), "args": list(args)})
+        entry = {"config": str(cfg if cfg.is_absolute() else (p.parent / cfg)), "args": list(args)}
+        if "idle_protection_s" in m:
+            entry["idle_protection_s"] = _number(m["idle_protection_s"], "idle_protection_s", 0, 86400, 0)
+        if "proactive_return_s" in m:
+            entry["proactive_return_s"] = _number(m["proactive_return_s"], "proactive_return_s", 1, 86400, None)
+        out.append(entry)
     default = data.get("default", ...)
     if default is not ... and default is not None and not isinstance(default, str):
         raise ModelsFileError('"default" must be a model name or null')
     auto = data.get("auto_swap", False)
     if not isinstance(auto, bool):
         raise ModelsFileError('"auto_swap" must be true or false')
+    policies = data.get("api_key_policies", {})
+    if not isinstance(policies, dict):
+        raise ModelsFileError("api_key_policies must be an object")
+    drain_probe = data.get("local_drain_probe", False)
+    if not isinstance(drain_probe, bool):
+        raise ModelsFileError("local_drain_probe must be true or false")
     return {"models": out, "default": default, "auto_swap": auto,
-            "swap_wait_s": _number(data.get("swap_wait_s"), "swap_wait_s", 0, 3600, 120.0),
-            "settle_s": _number(data.get("settle_s"), "settle_s", 0, 600, 0.0)}
+             "swap_wait_s": _number(data.get("swap_wait_s"), "swap_wait_s", 0, 3600, 120.0),
+             "settle_s": _number(data.get("settle_s"), "settle_s", 0, 600, 0.0),
+             "api_key_policies": policies, "local_drain_probe": drain_probe}
 
 
 def member_argv(argv: list[str], member: dict) -> list[str]:
@@ -113,12 +132,14 @@ def member_argv(argv: list[str], member: dict) -> list[str]:
 
 
 class Member:
-    def __init__(self, svc, handler_class, closers=(), activate=None):
+    def __init__(self, svc, handler_class, closers=(), activate=None, *, idle_protection_s=0, proactive_return_s=None):
         self.svc = svc
         self.name = svc.model
         self.handler_class = handler_class
         self.closers = list(closers)
         self.inflight = 0                               # requests the router handed to this member and not yet back
+        self.idle_protection_s = idle_protection_s
+        self.proactive_return_s = proactive_return_s
         # the serve settings its run config keeps in modules (server.py _process_state: the family's effort words,
         # env_to_user, engine_ready_s), put back each time this member takes the GPU; one process holds them all
         self.activate = activate or (lambda: None)
@@ -135,12 +156,19 @@ class SwitchError(Exception):
         self.status, self.code, self.retry_after = status, code, retry_after
 
 
+@dataclass(frozen=True)
+class KeyPolicy:
+    switch: str
+    models: frozenset[str] | None
+    timeout_s: float | None
+
+
 class ModelHost:
     """The members and which one holds the GPU.  `active` is the member that owns the cards (loaded, loading, or
     unloaded by its own idle timer); `switching` the member a switch is bringing up."""
 
     def __init__(self, members: list[Member], *, default=..., auto_swap: bool = False, swap_wait_s: float = 120.0,
-                 settle_s: float = 0.0):
+                 settle_s: float = 0.0, api_key_policies=None, local_drain_probe=False, clock=time.monotonic):
         if not members:
             raise ModelsFileError("no models")
         self.members: list[Member] = []
@@ -151,7 +179,7 @@ class ModelHost:
                     raise ModelsFileError(f"two models answer to the name {n!r} ({seen[n]} and {m.name})")
                 seen[n] = m.name
             self.members.append(m)
-        keys = {repr(sorted(_keys(m.svc.api_key))) for m in members}
+        keys = {tuple(sorted(_keys(m.svc.api_key))) for m in members}
         if len(keys) > 1:
             raise ModelsFileError("every model must use the same API key(s): give the key to the server "
                                   "(--api-key / STRATA_API_KEY), not in one model's config")
@@ -161,11 +189,48 @@ class ModelHost:
             raise ModelsFileError(f"default model {default!r} is not in the models file "
                                   f"({', '.join(m.name for m in self.members)})")
         self.default = self.find(default).name if default is not None else None
+        self.policies = self._key_policies({} if api_key_policies is None else api_key_policies, keys.pop())
+        self.local_drain_probe = local_drain_probe
+        self.admission_enabled = bool(self.policies or local_drain_probe or
+                                      any(m.idle_protection_s or m.proactive_return_s is not None for m in members))
+        for m in members:
+            if m.proactive_return_s is not None and (
+                    not self.default or m.proactive_return_s < m.idle_protection_s):
+                raise ModelsFileError("proactive_return_s needs a default model and must be at least idle_protection_s")
         self.auto_swap, self.swap_wait_s, self.settle_s = auto_swap, swap_wait_s, settle_s
+        self.clock = clock
         self.cond = threading.Condition()
         self.active: str | None = None
         self.switching: str | None = None
         self.last_switch: dict = {}
+        self.idle_since: float | None = None
+        self.protected_inflight = 0
+        self.retry_automatic_at = 0.0
+        self.admission = Counter()
+        self.closing = False
+        self.automatic_worker: threading.Thread | None = None
+        self.proactive_worker: threading.Thread | None = None
+
+    def _key_policies(self, raw, keys) -> dict[str, KeyPolicy]:
+        if not isinstance(raw, dict):
+            raise ModelsFileError("api_key_policies must map configured API keys to policy objects")
+        policies = {}
+        for i, (key, row) in enumerate(raw.items(), 1):
+            label = f"api_key_policies entry {i}"          # configuration errors must never print keys
+            if key not in keys:
+                raise ModelsFileError(f"{label} must refer to an existing server API key")
+            if not isinstance(row, dict) or set(row) - {"switch", "models", "timeout_s"}:
+                raise ModelsFileError(f"{label} expects switch, models and optional timeout_s")
+            mode = row.get("switch", "never")
+            if mode not in ("always", "when_idle", "never"):
+                raise ModelsFileError(f"{label}: switch must be always, when_idle or never")
+            names = row.get("models")
+            if names is not None and (not isinstance(names, list) or not names or
+                                      any(self.find(name) is None for name in names)):
+                raise ModelsFileError(f"{label}: models must list configured model names or aliases")
+            policies[key] = KeyPolicy(mode, None if names is None else frozenset(self.find(name).name for name in names),
+                                      _number(row.get("timeout_s"), "timeout_s", 1, 600, None))
+        return policies
 
     # ------------------------------------------------------------------ lookup
     def find(self, name) -> Member | None:
@@ -193,12 +258,17 @@ class ModelHost:
         return current
 
     # ------------------------------------------------------------------ admission
-    def admit(self, m: Member, deadline_s: float | None = None) -> None:
+    def admit(self, m: Member, deadline_s: float | None = None, *, mode="always", protected=True) -> None:
         """Before a request goes to member m: count it in, or raise SwitchError.  A request for the member a switch is
         bringing up waits for it; one for any other member is refused while a switch runs."""
         deadline = time.monotonic() + (deadline_s if deadline_s is not None else self.swap_wait_s + 1800.0)
         while True:
             with self.cond:
+                if self.closing:
+                    raise SwitchError(503, "server_draining", "the model host is draining")
+                if mode != "always":
+                    self._admit_automation(m, mode)
+                    return
                 while self.switching is not None:
                     if self.switching != m.name:
                         raise SwitchError(503, "model_switching",
@@ -212,19 +282,105 @@ class ModelHost:
                 if self.active in (None, m.name):
                     if self.active is None:
                         m.activate()
+                        self.idle_since = self.clock()
                     self.active = m.name
                     m.inflight += 1
+                    if protected:
+                        self.protected_inflight += 1
+                        self.idle_since = None
                     return
                 if not self.auto_swap:
                     raise SwitchError(409, "model_not_loaded",
                                       f'model {m.name} is configured but not loaded ({self.active} is); load it with '
                                       f'POST /v1/load {{"model": "{m.name}"}}')
-            self.switch(m.name)                         # auto_swap: this request brings its model up, then goes in
+            self.switch(m.name, reason="interactive")    # auto_swap: this request brings its model up, then goes in
 
-    def leave(self, m: Member) -> None:
+    def _admit_automation(self, m: Member, mode: str) -> None:
+        # Caller holds cond. Neither the readiness check nor the reservation can race a switch.
+        if self.switching or self.closing:
+            self.admission["busy"] += 1
+            raise SwitchError(409, "model_busy", "the model host is switching or draining")
+        resident = self.member(self.active) if self.active is not None else None
+        if resident is m and m.svc.loaded() and not m.svc._vision_down():
+            if m.inflight:
+                self.admission["busy"] += 1
+                raise SwitchError(409, "model_busy", f"{m.name} already has work running or queued")
+            m.inflight += 1
+            self.admission["admitted"] += 1
+            return
+        if mode == "when_idle" and self.auto_swap and self._eligible(resident):
+            self._start_automatic(m, resident, "automation")
+            self.admission["warming"] += 1
+            raise SwitchError(409, "model_not_loaded", f"{m.name} is warming for a later request")
+        self.admission["not_resident"] += 1
+        self.admission["switch_denied"] += 1
+        if resident and (resident.inflight or self._protection_left(resident) > 0) and mode == "when_idle":
+            self.admission["busy"] += 1
+            raise SwitchError(409, "model_busy", "the resident model still has work or idle protection")
+        raise SwitchError(409, "model_not_loaded", f"{m.name} is not ready as the resident model")
+
+    def leave(self, m: Member, *, protected=True) -> None:
         with self.cond:
             m.inflight -= 1
+            if protected:
+                self.protected_inflight -= 1
+                if not self.protected_inflight:
+                    self.idle_since = self.clock()
             self.cond.notify_all()
+
+    def _protection_left(self, resident: Member) -> float:
+        if self.protected_inflight:
+            return resident.idle_protection_s
+        if self.idle_since is None:
+            return 0
+        return max(0, resident.idle_protection_s - (self.clock() - self.idle_since))
+
+    def _eligible(self, resident: Member | None) -> bool:
+        return (not self.closing and self.switching is None and self.automatic_worker is None and
+                self.clock() >= self.retry_automatic_at and
+                (resident is None or (not resident.inflight and self._protection_left(resident) <= 0)))
+
+    def _start_automatic(self, target: Member, resident: Member | None, reason: str) -> None:
+        # Commit while holding cond. A later arrival sees switching instead of starting a competing load.
+        old = resident if resident is not target else None
+        self.switching = target.name
+        self.cond.notify_all()
+
+        def warm():
+            try:
+                self._finish_switch(target, old, 0, time.monotonic(), reason)
+            except SwitchError as error:
+                print(f"[strata] models: {reason} switch failed ({error.code})", flush=True)
+            finally:
+                with self.cond:
+                    self.automatic_worker = None
+                    self.cond.notify_all()
+
+        self.automatic_worker = threading.Thread(target=warm, name="strata-model-warm", daemon=True)
+        self.automatic_worker.start()
+
+    def maybe_return(self) -> bool:
+        with self.cond:
+            resident = self.member(self.active) if self.active is not None else None
+            if (not self.auto_swap or resident is None or resident.name == self.default or
+                    resident.proactive_return_s is None or self.idle_since is None or not self._eligible(resident) or
+                    self.clock() - self.idle_since < resident.proactive_return_s):
+                return False
+            self._start_automatic(self.member(self.default), resident, "proactive")
+            return True
+
+    def start_proactive(self) -> None:
+        if not self.auto_swap or not any(m.proactive_return_s is not None for m in self.members):
+            return
+
+        def run():
+            with self.cond:
+                while not self.closing:
+                    self.maybe_return()
+                    self.cond.wait(1.0)
+
+        self.proactive_worker = threading.Thread(target=run, name="strata-model-return", daemon=True)
+        self.proactive_worker.start()
 
     # ------------------------------------------------------------------ switching
     def _drain(self, member: Member, deadline: float) -> None:
@@ -249,7 +405,7 @@ class ModelHost:
                               retry_after=SWITCH_RETRY_S)
         return result
 
-    def switch(self, name: str, wait_s: float | None = None) -> dict:
+    def switch(self, name: str, wait_s: float | None = None, *, reason="manual") -> dict:
         """Make member `name` the one that holds the GPU and load it.  -> {"status": "loaded", "model", "from",
         "seconds"}; SwitchError when it cannot (busy, another switch, a load that failed: the previous member is
         loaded back first)."""
@@ -261,13 +417,19 @@ class ModelHost:
         with self.cond:
             while self.switching == target.name:      # the same switch is already on its way: wait for its outcome
                 self.cond.wait(1.0)
+            if self.closing:
+                raise SwitchError(503, "server_draining", "the model host is draining")
             if self.switching is not None:
                 raise SwitchError(409, "model_switching", f"the server is already switching to {self.switching}",
                                   retry_after=SWITCH_RETRY_S)
             old = self.member(self.active) if self.active not in (None, target.name) else None
             self.switching = target.name
             self.cond.notify_all()
-            deadline = time.monotonic() + wait_s
+        return self._finish_switch(target, old, wait_s, t0, reason)
+
+    def _finish_switch(self, target: Member, old: Member | None, wait_s: float, t0: float, reason: str) -> dict:
+        deadline = time.monotonic() + wait_s
+        automatic = reason in ("automation", "proactive")
         ok = False
         try:
             if old is not None:
@@ -287,11 +449,20 @@ class ModelHost:
                 self.switching = None
                 if ok:
                     self.active = target.name
+                    if old is not None or self.idle_since is None:
+                        self.idle_since = self.clock()
+                elif automatic:
+                    self.retry_automatic_at = self.clock() + AUTOMATIC_RETRY_S
+                    self.last_switch["reason"] = reason
+                if ok:
+                    out = {"status": "loaded", "model": target.name, "from": old.name if old else None,
+                           "seconds": round(time.monotonic() - t0, 2)}
+                    if self.admission_enabled:
+                        out["reason"] = reason
+                    self.last_switch = {**out, "at": time.time()}
                 self.cond.notify_all()
-        out = {"status": "loaded", "model": target.name, "from": old.name if old else None,
-               "seconds": round(time.monotonic() - t0, 2)}
-        self.last_switch = {**out, "at": time.time()}
-        print(f"[strata] models: {target.name} loaded{f' (was {old.name})' if old else ''} in {out['seconds']} s",
+        suffix = f" ({reason})" if self.admission_enabled else ""
+        print(f"[strata] models: {target.name} loaded{f' (was {old.name})' if old else ''} in {out['seconds']} s{suffix}",
               flush=True)
         return out
 
@@ -319,8 +490,8 @@ class ModelHost:
                     print(f"[strata] models: {cleanup}", flush=True)
         with self.cond:
             self.active = pending or back
-        self.last_switch = {"status": "failed", "model": target.name, "error": str(e), "back": back,
-                            "at": time.time()}
+            self.last_switch = {"status": "failed", "model": target.name, "error": str(e), "back": back,
+                                "at": time.time()}
         detail = (f"; {pending} still needs to finish unloading" if pending else
                   f"; {back} is loaded again" if back else "; no model is loaded")
         raise SwitchError(503, "model_load_failed", f"{target.name} could not be loaded: {e}"
@@ -344,6 +515,7 @@ class ModelHost:
             result = self._release(m, max(0.0, deadline - time.monotonic()))
             with self.cond:
                 self.active = None
+                self.idle_since = None
             return result
         finally:
             with self.cond:
@@ -364,17 +536,48 @@ class ModelHost:
         return data
 
     def status(self) -> dict:
-        return {"active": self.active, "switching": self.switching, "default": self.default,
-                "auto_swap": self.auto_swap, "models": [m.name for m in self.members],
-                "last_switch": self.last_switch}
+        with self.cond:
+            resident = self.member(self.active) if self.active is not None else None
+            idle_s = self.clock() - self.idle_since if self.idle_since is not None and not self.protected_inflight else None
+            proactive_in = None
+            if (self.auto_swap and resident is not None and resident.name != self.default and
+                    resident.proactive_return_s is not None and idle_s is not None):
+                proactive_in = max(0, resident.proactive_return_s - idle_s, self.retry_automatic_at - self.clock())
+            return {"active": self.active, "switching": self.switching, "default": self.default,
+                    "auto_swap": self.auto_swap, "models": [m.name for m in self.members],
+                    "last_switch": self.last_switch, "admission": dict(self.admission),
+                    "inflight": {m.name: m.inflight for m in self.members},
+                    "protected_inflight": self.protected_inflight, "idle_s": idle_s,
+                    "protection_remaining_s": self._protection_left(resident) if resident is not None else 0,
+                    "automation_can_switch": self.auto_swap and self._eligible(resident),
+                    "proactive_return_in_s": proactive_in}
+
+    def drain_status(self) -> dict:
+        with self.cond:
+            svc = self.current().svc
+            with svc.status_lock:
+                queued = svc.status.get("queued", 0)
+                busy = svc.status.get("busy") or any(m.inflight for m in self.members)
+            return {"live": {"state": "switching" if self.switching else "busy" if busy else "idle", "queued": queued}}
 
     def close(self) -> None:
+        self.begin_drain()
+        with self.cond:
+            workers = self.automatic_worker, self.proactive_worker
+        for worker in workers:
+            if worker is not None:
+                worker.join()
         for m in self.members:
             for close in m.closers:
                 try:
                     close()
                 except Exception as e:                  # noqa: BLE001 - the other members still close
                     print(f"[strata] models: closing {m.name}: {e}", flush=True)
+
+    def begin_drain(self) -> None:
+        with self.cond:
+            self.closing = True
+            self.cond.notify_all()
 
 
 def _keys(key) -> list[str]:
@@ -448,6 +651,19 @@ def make_router_handler(host: ModelHost, bad_body=Exception):
             query = parse_qs(urlsplit(p.path).query)
             if p.command == "POST":
                 if not p._authorized():
+                    p._drain_body()                    # deliver the 401 even when the client is still uploading
+                    return
+                policy = host.policies.get(p.key_id)
+                no_swap = any(value.strip().lower() == "false"
+                              for value in p.headers.get_all("X-Strata-Allow-Swap", []))
+                mode = "never" if no_swap else policy.switch if policy else "always"
+                restricted = policy is not None or no_swap
+                if restricted and path not in INFERENCE_ROUTES:
+                    self._policy_denied(p, path, "this client is not allowed to perform that operation")
+                    p._drain_body()
+                    return
+                if restricted and p._foreign_page():
+                    p._drain_body()
                     return
                 try:
                     body = p._body()
@@ -459,29 +675,59 @@ def make_router_handler(host: ModelHost, bad_body=Exception):
                 except ValueError:
                     req = None
                 asked = req.get("model") if isinstance(req, dict) else None
+                if restricted and isinstance(req, dict) and req.get("strata_mcp") is True:
+                    self._policy_denied(p, path, "this client is not allowed to invoke server-side MCP tools")
+                    return
+                if restricted and path == "/completion" and asked is None:
+                    asked = (query.get("model") or [None])[0]  # raw /completion has no model field
                 if path in ("/load", "/unload", "/v1/load", "/v1/unload"):
                     self._load_unload(p, path, req, asked)
                     return
                 try:
-                    m = host.route(asked, strict=path in TEXT_ROUTES)
-                    host.admit(m)
+                    if restricted and asked is None:
+                        raise SwitchError(400, "model_required", "this client must specify a model")
+                    if restricted:
+                        m = host.find(asked)
+                        if m is None:
+                            raise SwitchError(404, "model_not_found", "this model is not configured")
+                        if policy and policy.models is not None and m.name not in policy.models:
+                            self._policy_denied(p, path, "this client is not allowed to use that model")
+                            return
+                    else:
+                        m = host.route(asked, strict=path in TEXT_ROUTES)
+                    protected = not restricted and path in INFERENCE_ROUTES | {"/v1/images/generations"} \
+                        and path != "/v1/messages/count_tokens"
+                    host.admit(m, mode=mode, protected=protected)
                 except SwitchError as e:
-                    self._refuse(p, path, e)
+                    self._refuse(p, path, e, no_retry=restricted)
                     return
                 try:
-                    self._dispatch(self._delegate(m, p, body))
+                    delegate = self._delegate(m, p, body)
+                    if restricted:
+                        delegate.no_retry = True
+                    if policy and policy.timeout_s is not None:
+                        delegate.request_deadline = time.monotonic() + policy.timeout_s
+                    if mode != "always":
+                        m.svc.request_trace.resident_only = True
+                    self._dispatch(delegate)
                 finally:
-                    host.leave(m)
+                    if mode != "always":
+                        m.svc.request_trace.resident_only = False
+                    host.leave(m, protected=protected)
                 return
             if p.command == "GET" and (path in ("/v1/models", "/models") or path.startswith(("/v1/models/", "/models/"))):
                 if path.startswith("/v1/") and p._foreign_page(body=False):
                     return
                 if not p._authorized():
                     return
-                data = host.model_list()
+                with host.cond:
+                    data = host.model_list()
+                    catalog = {"object": "list", "data": data, "active": host.active, "switching": host.switching,
+                               "last_switch": host.last_switch}
+                    if host.admission_enabled:
+                        catalog["host"] = host.status()
                 if path in ("/v1/models", "/models"):
-                    p._json(200, {"object": "list", "data": data, "active": host.active, "switching": host.switching,
-                                  "last_switch": host.last_switch})
+                    p._json(200, catalog)
                     return
                 asked = unquote(path[len("/v1/models/" if path.startswith("/v1/") else "/models/"):])
                 item = next((x for x in data if x.get("id") == asked), None)
@@ -491,17 +737,37 @@ def make_router_handler(host: ModelHost, bad_body=Exception):
                 else:
                     p._json(200, item)
                 return
+            if host.policies and p.command != "OPTIONS":
+                # With scoped credentials, delegate only harmless reads. Otherwise a new admin route
+                # could silently become callable by an automation key.
+                auth = p.headers.get("Authorization", "")
+                given = auth[7:].strip() if auth.lower().startswith("bearer ") else p.headers.get("x-api-key", "")
+                if matched_key(given, host.current().svc.api_key) in host.policies and (
+                        p.command != "GET" or path not in KEY_MONITOR_ROUTES):
+                    self._policy_denied(p, path, "this client is not allowed to perform that operation")
+                    return
+            if (host.local_drain_probe and path == "/metrics" and p.command == "GET" and
+                    "Authorization" not in p.headers and "x-api-key" not in p.headers and
+                    ipaddress.ip_address(p.client_address[0]).is_loopback):
+                p._json(200, host.drain_status())        # no history or request data in the maintenance probe
+                return
             m = host.find((query.get("model") or [None])[0]) or host.current()
             self._dispatch(self._delegate(m, p))
 
-        def _refuse(self, p, path, e: SwitchError):
+        def _policy_denied(self, p, path, message):
+            with host.cond:
+                host.admission["policy_denied"] += 1
+            self._refuse(p, path, SwitchError(403, "client_policy_denied", message), no_retry=True)
+
+        def _refuse(self, p, path, e: SwitchError, *, no_retry=False):
             error = {"type": "server_error" if e.status >= 500 else "invalid_request_error", "code": e.code,
                      "message": str(e)}
             if path == "/v1/responses":
                 body = {"error": {**error, "param": None}}
             else:
                 body = {"error": error}
-            p._json(e.status, body, retry_after=e.retry_after)
+            p._json(e.status, body, retry_after=e.retry_after,
+                    headers={"x-should-retry": "false"} if no_retry else None)
 
         def _load_unload(self, p, path, req, asked):
             if p._foreign_page():

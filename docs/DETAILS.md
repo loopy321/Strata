@@ -435,7 +435,7 @@ API without the engine or the vision encoder. The first generation request or `P
 aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
 
 **Several models on one port** (opt-in). `terminal/serve/server.py --engine strata --models models.json` serves every run
-config the file lists from one address, one API key and one process. Each model is set up exactly as its own server
+config the file lists from one address, a shared set of API keys and one process. Each model is set up exactly as its own server
 would be; only one holds the GPU at a time:
 
 ```json
@@ -450,6 +450,10 @@ would be; only one holds the GPU at a time:
 | `default` | The model loaded at start. `null`: none, the first request or `/v1/load` loads one. Left out: the first model. `--default-model NAME` (or `none`) overrides it. |
 | `auto_swap` | `false` (default): a request for a model that is not loaded gets **409** `model_not_loaded`. `true`: the request switches to its model first. |
 | `swap_wait_s` | How long a switch waits for the running requests of the loaded model (default 120). It never cuts an answer; after that it answers **409** `model_busy` and nothing changes. |
+| `idle_protection_s` | Per member, wait this many seconds after the last interactive inference finishes before a low-priority key may evict it. Defaults to 0. |
+| `proactive_return_s` | Per member, optionally return to the default member after this many idle seconds. Must be at least `idle_protection_s`; requires `auto_swap`. |
+| `api_key_policies` | Optional map from configured credentials to inference-only policies. Each accepts `switch` (`always`, `when_idle`, `never`), an optional `models` allowlist and an optional cooperative `timeout_s`. |
+| `local_drain_probe` | Opt in to a credential-free loopback `GET /metrics` with only busy/idle state and queue depth. Detailed metrics still require authentication if API keys are configured. |
 
 A request goes to the model its `"model"` names (the model's name or an alias, any case). A text request with an unknown
 model gets **404** `model_not_found` with `--strict-model`; otherwise it goes to the loaded model, which answers as on
@@ -462,6 +466,19 @@ every model as `loaded` or `unloaded`; the other GET routes (`/health`, `/props`
 model, or for the one named by `?model=NAME`. Every model must use the same API key: give it to the server, not in one
 model's config. Each model's own settings (its reasoning-effort words, `env_to_user`, `engine_ready_s`) are in force while
 it holds the GPU. A switch costs what a start of the other model costs, plus the unload of the loaded one.
+
+Key policies require an explicit model name or configured alias. `never` requires the requested model to be resident,
+ready and idle. `when_idle` can reserve a switch after the old member's protection expires: the triggering request gets
+an immediate **409** `model_not_loaded`; a later request can use the warmed model. Neither mode adds a queue. Busy or
+protected residency returns **409** `model_busy`. The host checks these conditions and commits the reservation under
+the same lock as an interactive switch. Active and queued interactive work prevent eviction. Reads of health, metrics,
+and models don't extend protection. A policy key cannot operate management endpoints or invoke server-side MCP tools.
+`X-Strata-Allow-Swap: false` narrows a request to resident-only; no header grants extra privileges. Keep registries with
+keys private.
+
+When registry admission is configured, `GET /v1/models` also returns `host` with reservation counts, elapsed idle and
+remaining protection time, automatic return eligibility, refusal counters and the last switch reason. These timers
+measure the host's inference activity, not whether a client application has finished its broader task.
 
 **Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
 `"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments

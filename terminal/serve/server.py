@@ -5389,6 +5389,8 @@ class Service:
         the free-VRAM check.  The caller holds self.fifo."""
         if self.loaded() and not self._vision_down():
             return
+        if getattr(self.request_trace, "resident_only", False):
+            raise ModelBusy("the model stopped being ready after admission")
         hook_failed = None
         if self.before_load:
             cmd = self.before_load
@@ -7691,6 +7693,9 @@ def make_handler(svc: Service):
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
+        request_deadline = None                             # optional native-host client policy, monotonic
+        request_timed_out = False
+        no_retry = False
 
         def log_message(self, fmt, *args):
             pass
@@ -7871,6 +7876,10 @@ def make_handler(svc: Service):
 
             def watch():
                 while not done.wait(0.5) and not cancel.is_set():
+                    if self.request_deadline is not None and time.monotonic() >= self.request_deadline:
+                        self.request_timed_out = True
+                        svc.note_client_disconnect(cancel)
+                        return
                     try:
                         readable, _, _ = select.select([sock], [], [], 0)
                         gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
@@ -7920,6 +7929,12 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _json(self, code, obj, headers=None, retry_after=None):
+            if self.request_timed_out and not self.answer_started:
+                code, retry_after = 408, None
+                obj = {"error": {"type": "invalid_request_error", "code": "request_timeout",
+                                 "message": "the client policy's inference deadline expired"}}
+            if self.no_retry and code >= 400:
+                headers = {**(headers or {}), "x-should-retry": "false"}
             path = self.path.split("?")[0].rstrip("/")
             if code >= 400 and isinstance(obj.get("error"), dict) and \
                     V1_V1_ALIASES.get(path, path) in ("/v1/messages", "/v1/messages/count_tokens"):
@@ -8530,7 +8545,10 @@ def make_handler(svc: Service):
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:
-                self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                error = {"type": "model_busy", "message": str(e)}
+                if self.no_retry:
+                    error["code"] = "model_busy"
+                self._json(409, {"error": error})
             except QueueWaitExpired as e:
                 error = {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": str(e)}
                 self._note(error=error)
@@ -8592,6 +8610,8 @@ def make_handler(svc: Service):
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
                     svc.request_trace.record = None
+                if self.request_timed_out and not self.answer_started:
+                    self._json(408, {})
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
@@ -9946,12 +9966,15 @@ def _main_models(a, argv: list, *, lifecycle_event=None, interrupt_exit_code: in
             print(f"[strata] models: setting up {entry['config']} ...", flush=True)
             svc, closers, state = _build_member(argv, entry, baseline)
             members.append(mh.Member(svc, make_handler(svc), closers,
-                                     activate=functools.partial(_apply_process_state, state)))
+                                     activate=functools.partial(_apply_process_state, state),
+                                     idle_protection_s=entry.get("idle_protection_s", 0),
+                                     proactive_return_s=entry.get("proactive_return_s")))
         default = spec["default"]
         if a.default_model is not None:
             default = None if a.default_model.strip().lower() == "none" else a.default_model
         host = mh.ModelHost(members, default=default, auto_swap=spec["auto_swap"], swap_wait_s=spec["swap_wait_s"],
-                            settle_s=spec["settle_s"])
+                            settle_s=spec["settle_s"], api_key_policies=spec["api_key_policies"],
+                            local_drain_probe=spec["local_drain_probe"])
     except (mh.ModelsFileError, SystemExit) as e:
         for m in members:
             for close in m.closers:
@@ -9967,11 +9990,12 @@ def _main_models(a, argv: list, *, lifecycle_event=None, interrupt_exit_code: in
     try:
         if host.default is not None and not a.lazy:
             try:
-                host.switch(host.default)
+                host.switch(host.default, reason="startup")
             except mh.SwitchError as e:
                 print(f"[strata] models: {e}", file=sys.stderr)
                 return 1
         httpd = Server((host_addr, a.port), mh.make_router_handler(host, bad_body=BadBody))
+        host.start_proactive()
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         here = ("[::1]" if host_addr == "::" else "127.0.0.1" if host_addr in ("0.0.0.0", "") else
                 f"[{host_addr}]" if ":" in host_addr else host_addr)
@@ -9983,6 +10007,7 @@ def _main_models(a, argv: list, *, lifecycle_event=None, interrupt_exit_code: in
         interrupted = True
         print("\n[strata] stopping (Ctrl+C again to end the engines at once) ...", flush=True)
     finally:
+        host.begin_drain()
         for m in members:
             m.svc.begin_drain()
         if a.shutdown_timeout is not None:
